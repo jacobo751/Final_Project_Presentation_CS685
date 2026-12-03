@@ -3,9 +3,23 @@
 <package format="3">
   <name>cs685_final</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
-  <maintainer email="mcourch@todo.todo">mcourch</maintainer>
-  <license>TODO: License declaration</license>
+  <description>Final Project Package for CS685</description>
+  <maintainer email="mcourch@gmu.edu">mcourch</maintainer>
+  <license>Apache License 2.0</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>stretch_nav2</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>tf2_geometry_msgs</exec_depend>
+  <exec_depend>cs685_fall26_materials</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
