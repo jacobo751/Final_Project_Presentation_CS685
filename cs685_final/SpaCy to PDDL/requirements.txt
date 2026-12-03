@@ -1,0 +1,3 @@
+spacy
+unified-planning
+up-fast-downward
