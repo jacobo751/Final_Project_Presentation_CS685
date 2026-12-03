@@ -193,8 +193,7 @@ if __name__ == '__main__':
     parser.add_argument('--problem', dest='problem_override')
     parser.add_argument('--use-xml', action='store_true',
                         help='Generate a test inventory from MuJoCo XML')
-    parser.add_argument('--xml-file', default=str(Path.home() /
-                        'ament_ws/src/cs685_fall26_materials/casas/large_house/large_house.xml'),
+    parser.add_argument('--xml-file', default=str(Path(__file__).resolve().parent / 'large_house.xml'),
                         help='MuJoCo environment XML path')
     args = parser.parse_args()
     domain = args.domain_override or args.domain_file
