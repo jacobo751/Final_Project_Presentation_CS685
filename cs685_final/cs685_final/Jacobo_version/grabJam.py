@@ -65,6 +65,7 @@ class GrabJam(Node):
         self.ready_grab = False
 
         self.grab_service = self.create_service(Trigger, '/start_grab', self.grab_startup)
+        self.reset_grab_service = self.create_service(Trigger, '/reset_grab', self.reset_service)
 
         self.grab_started = False
 
@@ -137,18 +138,67 @@ class GrabJam(Node):
         # The marker is on the lid. Grabbing ~1.6 cm under where it is measured worked; higher, the fingers
         # only pinch the lid and the jar slips out (lower is limited by min_lift).
         self.z_grab_offset = 0.016
+
+        # Per-object settings, these can be changed between grabs to grab different items like the water bottle.
+        #   ros2 param set /grab_jam marker_id 101 ; ro2 param set /grab_jam z_grab_offset 0.07
+        # By default is for the jam jar below. The water bottle and the milk carton are 101 and 102 respectively.
+        self.declare_parameter('marker_id', 100)
+        self.declare_parameter('z_grab_offset', 0.016)
+        self.declare_parameter('gripper_close', -0.15)
+        self.declare_parameter('min_lift', 0.857)
+        self.marker_id = 100
+
         # self.pc_sub = self.create_subscription(PointCloud2, '/gripper_camera/depth/color/points', self.on_find_lid_counter, qos_profile_sensor_data)
         self.visual_servo_timer = None
         self.visual_servo_delay = 1.0
 
+    def load_object_parameters(self):
+        self.marker_id = int(self.get_parameter('marker_id').value)
+        self.z_grab_offset = float(self.get_parameter('z_grab_offset').value)
+        self.gripper_close = float(self.get_parameter('gripper_close').value)
+        self.min_lift = float(self.get_parameter('min_lift').value)
+
+    def reset_state(self):
+        # Reset the state to the beginning right after start-up so its ready to grab a second item.
+        for name in ('find_jar_timer', 'base_align_timer', 'servo_step_timer', 'visual_servo_timer', 'base_move_timer'):
+            timer = getattr(self, name)
+            if timer is not None:
+                timer.cancel()
+                self.destroy_timer(timer)
+                setattr(self, name, None)
+
+        self.jar_pose = self.jar_pose_map = self.jar_found = None
+        self.saved_jar_pose_map = None
+        self.gripper_jar_pose = self.gripper_jar_pose_map = None
+        self.saved_gripper_jar_pose_map = None
+        self.jar_samples.clear()
+        self.ready_grab = self.grab_started = self.ik_complete = False
+        self.visual_servo_started = self.visual_servo_done = False
+        self.servo_motion = False
+        self.servo_stage = 'straighten'
+        self.servo_tries = 0
+        self.servo_ext_goal = None
+        self.base_aligned = False
+        self.wrist_reach = None
+
+    def reset_service(self, request, response):
+        self.reset_state()
+        response.success = True
+        response.message = 'Grab sate reset. Call /start_grab for the next object.'
+        return response
+
     def grab_startup(self, request, response):
 
+        if self.visual_servo_done:
+            self.reset_state()
         if self.ready_grab or self.grab_started:
             response.success = False
             response.message = 'Grab sequence has started already.'
             return response
 
-        self.get_logger().info('Starting grab sequence. Time for jam.') 
+        #self.get_logger().info('Starting grab sequence. Time for jam.')
+        self.load_object_parameters()
+        self.get_logger().info(f'Starting grab sequence for marker {self.marker_id}, grabbing {self.z_grab_offset:.3f} m below its top')
         self.grab_started = True
         # Open first: that also moves the fingers out of the gripper camera's view of the jar.
         self.open_gripper()
@@ -286,7 +336,7 @@ class GrabJam(Node):
 
     def on_marker_array(self, msg):
         for marker in msg.markers:
-            if marker.id == 100:
+            if marker.id == self.marker_id:
                 pose = PoseStamped()
                 pose.header = marker.header
                 pose.pose = marker.pose
@@ -345,7 +395,7 @@ class GrabJam(Node):
 
     def on_gripper_marker_array(self, msg):
         for marker in msg.markers:
-            if marker.id == 100:
+            if marker.id == self.marker_id:
                 pose = PoseStamped()
                 pose.header = marker.header
                 pose.pose = marker.pose
