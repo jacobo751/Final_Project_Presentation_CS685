@@ -19,13 +19,16 @@ class Detection:
     label: str
     box: tuple          # x0, y0, x1, y1 (pixels)
     score: float
+    pixels: tuple = None   # (rows, cols) of the blob's pixels, when the backend has them (HSV)
 
 
 class HsvBackend:
     """ranges = {label: {'low': (h,s,v), 'high': (h,s,v), 'min_area': px}}.  OpenCV HSV: H 0-179."""
 
-    def __init__(self, ranges, rgb=True):
-        self.ranges, self.rgb = ranges, rgb
+    def __init__(self, ranges, rgb=True, max_blobs=1):
+        # max_blobs > 1 returns the largest few blobs per label, so a size/height check can pick the right one
+        # (in the simulator the faucet and the floor tiles are as dark as the water bottle).
+        self.ranges, self.rgb, self.max_blobs = ranges, rgb, max_blobs
 
     def detect(self, image):
         hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV if self.rgb else cv2.COLOR_BGR2HSV)
@@ -34,14 +37,17 @@ class HsvBackend:
             mask = cv2.inRange(hsv, np.array(rg['low'], np.uint8), np.array(rg['high'], np.uint8))
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-            n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+            n, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
             if n <= 1:
                 continue
-            i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-            x, y, w, h, area = stats[i]
-            if area >= rg.get('min_area', 300):
+            order = 1 + np.argsort(-stats[1:, cv2.CC_STAT_AREA])
+            for i in order[:self.max_blobs]:
+                x, y, w, h, area = stats[i]
+                if area < rg.get('min_area', 300):
+                    break
                 out.append(Detection(label, (int(x), int(y), int(x + w), int(y + h)),
-                                     float(min(1.0, area / (4.0 * rg.get('min_area', 300))))))
+                                     float(min(1.0, area / (4.0 * rg.get('min_area', 300)))),
+                                     np.nonzero(labels == i)))
         return out
 
 
@@ -120,3 +126,43 @@ class ObjectRegistry:
     def as_list(self):
         return [{'label': k, 'position': [round(c, 3) for c in self.position(k)], 'hits': t['hits'],
                  'confirmed': self.confirmed(k)} for k, t in self.tracks.items() if t['samples']]
+
+
+def quat_to_matrix(x, y, z, w):
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def blob_points(pixels, depth_m, fx, fy, cx, cy, d_min=0.2, d_max=4.0):
+    """Camera-frame 3D points (N x 3) of a blob's pixels that have valid depth."""
+    rows, cols = pixels
+    z = depth_m[rows, cols]
+    ok = (z > d_min) & (z < d_max)
+    rows, cols, z = rows[ok], cols[ok], z[ok]
+    return np.stack([(cols - cx) * z / fx, (rows - cy) * z / fy, z], axis=1)
+
+
+def measure(points_map, camera_xy=None):
+    """Size and place of an object from its points in the map frame (z up).
+    Robust to stray pixels: 5th-95th percentiles. Returns None for too few points.
+    With camera_xy, 'width' is measured across the line of sight only: depth noise along the line of
+    sight made a 7 cm bottle measure 23 cm wide."""
+    if len(points_map) < 15:
+        return None
+    lo, hi = np.percentile(points_map, 5, axis=0), np.percentile(points_map, 95, axis=0)
+    centre = np.median(points_map, axis=0)
+    if camera_xy is not None:
+        d = centre[:2] - np.asarray(camera_xy, dtype=float)
+        n = np.array([-d[1], d[0]]) / max(1e-6, float(np.hypot(*d)))
+        across = points_map[:, :2] @ n
+        width = float(np.percentile(across, 95) - np.percentile(across, 5))
+    else:
+        width = float(math.hypot(hi[0] - lo[0], hi[1] - lo[1]))
+    return {'top': float(hi[2]), 'bottom': float(lo[2]), 'height': float(hi[2] - lo[2]),
+            'width': width, 'xy': (float(centre[0]), float(centre[1]))}
+
+
+def fits(m, spec):
+    """spec = {'top': (min, max), 'height': (min, max), 'width': (min, max)}; a missing key means any."""
+    return all(lo <= m[key] <= hi for key, (lo, hi) in spec.items())

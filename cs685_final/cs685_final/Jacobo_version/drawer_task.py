@@ -15,6 +15,12 @@ progress goes to the log, ending with one line the runner watches for:
     /close_drawer     pushes the drawer shut with the closed gripper.
     /go_home          drives back to where the robot was when this node made its
                       first move: the spot grabJam.py grabs the jar from.
+    /search_objects   looks for the water bottle and the milk carton with
+                      Perception/object_detector.py (which gives each one a virtual
+                      ArUco marker: 101 bottle, 102 milk). Sweeps the head almost all
+                      the way round; if the bottle is not seen, drives to the next
+                      look-point (SEARCH_LOOK_POINTS) and looks again. Object
+                      positions are never given: they come from the camera.
 
 The drawer is stack_2_main_group_3 in large_house.xml: the top drawer 0.55 m to
 the left of the jam jar on the same counter. Its numbers below come from that file
@@ -29,6 +35,7 @@ TF says the base is there. Waits are judged in simulator time, because the simul
 runs far slower than real time.
 """
 
+import json
 import math
 import threading
 import time
@@ -38,12 +45,13 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from action_msgs.msg import GoalStatus
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import PointStamped, PoseStamped
 from rosgraph_msgs.msg import Clock
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float64MultiArray, String
 from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 from tf2_geometry_msgs import do_transform_point, do_transform_pose_stamped
@@ -52,6 +60,35 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 from visualization_msgs.msg import MarkerArray
 
 JAR_MARKER_ID = 100
+
+# ---- Object search (uses Perception/object_detector.py, which finds the objects and gives each one a
+# virtual ArUco marker). Nothing here says where the objects are: the robot looks around, and if the
+# water bottle is not seen it drives to the next look-point and looks again.
+SEARCH_TARGETS = {'water bottle': 101, 'milk carton': 102}   # label -> virtual ArUco marker id
+SEARCH_REQUIRED = ('water bottle',)
+SEARCH_PANS = (1.5, 0.9, 0.3, -0.3, -0.9, -1.5, -2.1, -2.7, -3.3, -3.9)   # head pan range is -4.04 .. 1.73
+SEARCH_TILTS = (-0.35, -0.7)     # far, then near (into the sink)
+SEARCH_DWELL = 2.5               # seconds per view (the detector needs 4 sightings)
+# Search route: places to look from, in the kitchen, in order (map x, y). These are viewpoints, not object
+# positions (like coverage_waypoints in Search/search.py). The sink is only visible from close by: from
+# the start spot it is below the rim.
+SEARCH_LOOK_POINTS = ((1.0, -1.98),)
+
+# ---- Sink (sink_left_group in large_house.xml; a fixture, like the drawer). Its basin spans x 0.085..0.525,
+# y -2.163..-1.797, floor at z 0.734, rim 0.92; the room is on the +x side. The water bottle stands in the
+# middle (0.30, -1.98), so the carton goes beside it, toward the y = -1.80 wall.
+SINK_BOX = (0.085, 0.525, -2.163, -1.797, 0.70, 0.95)      # x_min, x_max, y_min, y_max, z_min, z_max
+SINK_PLACE = (0.32, -1.87)       # where the carton's centre goes (map x, y)
+SINK_FLOOR_Z = 0.734
+SINK_RIM_Z = 0.92
+SINK_STAND = (0.95, -1.87, -math.pi / 2)   # base pose: facing -y, so the arm (right side) points at the sink
+CARRY_LIFT = 1.05                # lift while carrying: the carton clears the counter and the sink rim
+GRIPPER_HOLD_CARTON = -0.20      # grip streamed while driving with the carton (its corners stop the fingers near
+                                 # -0.07); a hard squeeze (-0.35) on the pinched corners flicked it out
+CARRY_STEP = 0.05               # arm moves with the carton go in steps this long (m); 0.10 lost it once
+CARTON_HELD = -0.15             # fingers stay above this while holding the carton (seen -0.10 .. +0.06); empty
+                                 # fingers go to the carry command (-0.20), which GRIPPER_EMPTY does not catch
+CARTON_HALF_HEIGHT = 0.09        # the carton (17 cm tall) is held about at its middle
 
 # ---- Drawer stack_2_main_group_3, map frame, from large_house.xml ----
 DRAWER_X = 2.45                 # drawer and handle centre, along the counter
@@ -68,6 +105,7 @@ BASE_Y = -1.42                  # where the base stands (start pose is y = -1.0)
 PULL = 0.30                     # how far to pull the drawer open (it slides up to 0.6 m)
 TRAVEL_LIFT = 1.0               # lift height while driving: the arm passes over counter and drawer
 TRAVEL_LIFT_JAR = 1.05
+LOOK_LIFT = TRAVEL_LIFT         # arm in, wrist straight, as in the search: lower, the arm hits the cabinet fronts
 # grabJam.py found the wrist housing hits an edge when the grasp centre is less than
 # ~4 cm above it (lift 0.857 over the 0.92 m counter). Keep 6 cm over the drawer front.
 EDGE_CLEARANCE = 0.06
@@ -124,13 +162,27 @@ class DrawerTask(Node):
         self.create_subscription(MarkerArray, '/aruco/marker_array', self.on_head_markers, 10,
                                  callback_group=group)
 
+        self.objects = {}       # label -> entry of /objects/json (object_detector.py)
+        self.search_results = {}  # label -> entry confirmed while standing at a look-point
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(String, '/objects/json', self.on_objects, latched, callback_group=group)
+        self.objects_reset = self.create_client(Trigger, '/objects/reset', callback_group=group)
+        # The same detector on the gripper camera: it sees down into the sink, where the head camera cannot.
+        self.objects_gripper = {}
+        self.create_subscription(String, '/objects_gripper/json', self.on_objects_gripper, latched, callback_group=group)
+        self.objects_gripper_reset = self.create_client(Trigger, '/objects_gripper/reset', callback_group=group)
+
         self.busy = False
         self.home = None        # base pose (x, y, yaw) at this node's first step: where the jar is grabbed
         self.opening = None     # how far the drawer was actually pulled open (m)
         for name, step in (('/open_drawer', self.open_drawer), ('/place_in_drawer', self.place_in_drawer),
-                           ('/close_drawer', self.close_drawer), ('/go_home', self.go_home)):
+                           ('/close_drawer', self.close_drawer), ('/go_home', self.go_home),
+                           ('/search_objects', self.search_objects), ('/place_in_sink', self.place_in_sink),
+                           ('/line_up_milk', self.line_up_milk)):
             self.create_service(Trigger, name, self.starter(name.strip('/'), step), callback_group=group)
-        self.get_logger().info('Drawer task ready: /open_drawer, /place_in_drawer, /close_drawer, /go_home')
+        self.get_logger().info('Drawer task ready: /open_drawer, /place_in_drawer, /close_drawer, /go_home, '
+                               '/search_objects, /place_in_sink, /line_up_milk')
 
     # ------------------------------------------------------------------ services
     def starter(self, step_name, step):
@@ -281,6 +333,216 @@ class DrawerTask(Node):
         else:
             self.get_logger().warning('The jar left the gripper, but no camera could confirm it is in the drawer.')
 
+    def search_objects(self):
+        """Look around for the water bottle and the milk carton; drive to the next look-point if the
+        water bottle has not been found yet. The detector gives each found object a virtual ArUco marker."""
+        if not self.objects_reset.wait_for_service(timeout_sec=5.0):
+            raise TaskFailed('object_detector.py is not running (no /objects/reset service).')
+        self.search_results = {}
+        head = (self.positions['joint_head_pan'], self.positions['joint_head_tilt'])
+        self.say('Raising the arm out of the way and looking around.')
+        self.stow(TRAVEL_LIFT)
+        try:
+            self.look_around()
+            for x, y in SEARCH_LOOK_POINTS:
+                if all(self.found(t) for t in SEARCH_REQUIRED):
+                    break
+                self.say(f'The water bottle is not in sight: driving to the next place to look from '
+                         f'(x = {x:.2f}, y = {y:.2f}).')
+                self.go_to(x, y, self.home[2])
+                self.look_around()
+        finally:
+            self.move({'joint_head_pan': head[0], 'joint_head_tilt': head[1]})
+        for label, marker in SEARCH_TARGETS.items():
+            o = self.found(label)
+            if o:
+                x, y, z = o['position']
+                self.say(f'FOUND the {label} at x = {x:.2f}, y = {y:.2f}, z = {z:.2f} '
+                         f'(virtual ArUco marker {marker}).')
+            else:
+                self.say(f'Did not find the {label}.')
+        if self.jar_seen_head:
+            x, y, z = self.jar_seen_head[1]
+            self.say(f'Also saw the jam jar at x = {x:.2f}, y = {y:.2f}, z = {z:.2f} (ArUco marker {JAR_MARKER_ID}).')
+        missing = [t for t in SEARCH_REQUIRED if not self.found(t)]
+        if missing:
+            raise TaskFailed(f'did not find the {", ".join(missing)} after looking from every place.')
+
+    def line_up_milk(self):
+        """Before grabJam.py grabs the milk carton: go to the grab spot and slide the base so the arm is
+        straight in front of the carton (grabJam's own base move times out in this slow simulator, and an
+        arm reaching in at an angle knocked the carton over). The carton's position comes from the
+        head-camera detector."""
+        self.go_home()
+        # Arm in and wrist straight (as in the search): a turned or tilted wrist left by a failed grab hides the carton.
+        self.stow(LOOK_LIFT)
+        where = None
+        for pan in (-1.2, -0.9, -1.5, -1.8):         # toward the counter (the arm's side), like the search
+            where = self.look_for_object('milk carton', pan=pan, tilt=-0.35, seconds=6.0)
+            if where is not None:
+                break
+        if where is None:
+            raise TaskFailed('the head camera does not see the milk carton from here (run the search, 6).')
+        self.say(f'Milk carton at x = {where[0]:.2f}, y = {where[1]:.2f}, z = {where[2]:.2f}.')
+        self.line_up_point(where[:2])
+
+    def place_in_sink(self):
+        """Carry the object in the gripper (the milk carton) to the sink and let go of it in the basin."""
+        if self.finger() < CARTON_HELD:
+            raise TaskFailed('the gripper is empty: pick up the milk carton first.')
+        self.say('Pulling the carton in and raising it above the counter.')
+        # No extra squeeze here: a new close command on the corner-pinched carton flicked it out of the fingers.
+        self.say(f'Fingers at {self.finger():.3f} after the grab.')
+        self.move({'joint_lift': max(self.positions['joint_lift'], CARRY_LIFT)}, seconds=3.0)
+        self.say(f'Fingers at {self.finger():.3f} after lifting.')
+        # Pull in a little at a time: one move snaps the arm in so fast that it flung the carton out.
+        self.move_in_steps('wrist_extension', 0.0, CARRY_STEP)
+        if self.finger() < CARTON_HELD:
+            raise TaskFailed(f'the carton slipped out of the gripper while pulling it in (fingers at {self.finger():.3f}).')
+
+        self.say('Driving to the sink with the carton.')
+        self.go_to(*SINK_STAND, gripper=GRIPPER_HOLD_CARTON)
+        self.line_up_point(SINK_PLACE, gripper=GRIPPER_HOLD_CARTON)
+
+        if self.finger() < CARTON_HELD:
+            raise TaskFailed(f'the carton was dropped while driving to the sink (fingers at {self.finger():.3f}).')
+        carry_z = self.frame_in_map('link_grasp_center').z
+        if carry_z - CARTON_HALF_HEIGHT < SINK_RIM_Z + 0.03:
+            raise TaskFailed(f'the carton is too low to pass over the sink rim (grasp at z = {carry_z:.2f}).')
+        px, py = SINK_PLACE
+        self.say(f'Reaching over the sink (x = {px:.2f}, y = {py:.2f}).')
+        self.move_in_steps('wrist_extension', self.extension_for((px, py, carry_z)), CARRY_STEP)
+        release_z = SINK_FLOOR_Z + CARTON_HALF_HEIGHT + 0.05
+        self.say(f'Lowering the carton into the basin (grasp height {release_z:.2f}).')
+        self.move_in_steps('joint_lift', self.lift_for((px, py, release_z)), CARRY_STEP)
+
+        if self.finger() < CARTON_HELD:
+            raise TaskFailed(f'the carton was dropped on the way to the sink (fingers at {self.finger():.3f}).')
+        self.say(f'Letting go of the carton (fingers at {self.finger():.3f}).')
+        self.move({'joint_gripper_finger_left': GRIPPER_OPEN, 'joint_gripper_finger_right': GRIPPER_OPEN})
+        time.sleep(1.5)
+
+        # Check where it is while the hand is still down in the basin: from here the gripper camera sees the
+        # carton (raised, it looks over it; the head camera cannot see past the rim from where the robot stands).
+        where = self.gripper_sees('milk carton', seconds=20.0)
+        self.move({'joint_lift': CARRY_LIFT}, seconds=3.0)
+        self.move({'wrist_extension': 0.0}, seconds=4.0)
+        if where is None:
+            where = self.look_for_object('milk carton', pan=-math.pi / 2, tilt=-0.7)
+        if where is None:
+            self.get_logger().warning('The carton left the gripper, but the head camera could not confirm where it is.')
+            return
+        x, y, z = where
+        x0, x1, y0, y1, z0, z1 = SINK_BOX
+        if x0 <= x <= x1 and y0 <= y <= y1 and z0 <= z <= z1:
+            self.say(f'The milk carton is in the sink at x = {x:.2f}, y = {y:.2f}, z = {z:.2f}.')
+        else:
+            raise TaskFailed(f'the carton ended up outside the sink, at x = {x:.2f}, y = {y:.2f}, z = {z:.2f}.')
+
+    def look_for_object(self, label, pan, tilt, seconds=10.0):
+        """Point the head, clear the detector's list, and wait for the object to be confirmed again."""
+        head = (self.positions['joint_head_pan'], self.positions['joint_head_tilt'])
+        self.move({'joint_head_pan': pan, 'joint_head_tilt': tilt})
+        try:
+            if self.objects_reset.wait_for_service(timeout_sec=3.0):
+                self.call(self.objects_reset)
+            self.objects = {}
+            end = time.time() + seconds
+            while time.time() < end:
+                o = self.objects.get(label)
+                if o and o.get('confirmed'):
+                    return o['position']
+                time.sleep(0.2)
+            return None
+        finally:
+            self.move({'joint_head_pan': head[0], 'joint_head_tilt': head[1]})
+
+    def move_in_steps(self, joint, goal, step):
+        """Move one joint to goal in steps of at most step (gentle on something held loosely)."""
+        n = max(1, math.ceil(abs(goal - self.positions[joint]) / step))
+        start = self.positions[joint]
+        for i in range(1, n + 1):
+            self.move({joint: start + (goal - start) * i / n}, seconds=1.0)
+            time.sleep(0.3)
+
+    def line_up_point(self, point, gripper=None):
+        """Drive along the base's axis until the grasp centre is straight in front of the map point
+        (works for any heading; line_up_with assumes the arm points along map +y)."""
+        try:
+            offset = 0.0
+            yaw0 = self.base_pose()[2]
+            for _ in range(4):
+                if abs(wrap(self.base_pose()[2] - yaw0)) > math.radians(5):
+                    raise TaskFailed('the base turned while sliding sideways (the arm may have hit something).')
+                target = self.map_to_base((point[0], point[1], 0.0))
+                offset = target.x - self.frame_in_base('link_grasp_center').x
+                if abs(offset) < 0.01:
+                    break
+                self.stream_base(translate=offset, gripper=gripper)
+            self.say(f'Arm lined up with ({point[0]:.2f}, {point[1]:.2f}) (off by {offset:.3f} m).')
+        finally:
+            self.call(self.streaming_off)
+
+    def frame_in_map(self, frame):
+        return self.tf_buffer.lookup_transform('map', frame, Time()).transform.translation
+
+    def look_around(self):
+        """Sweep the head over almost a full circle, at two tilts; stop as soon as every target is found.
+        Only sightings made here, standing still, count: the detector's list is cleared first (while
+        driving, the head kept looking and once took a stool in the next room for the bottle)."""
+        self.call(self.objects_reset)
+        self.objects = {}
+        pans = list(SEARCH_PANS)
+        try:
+            for tilt in SEARCH_TILTS:
+                for pan in pans:
+                    if all(self.found(t) for t in SEARCH_TARGETS):
+                        return
+                    self.move({'joint_head_pan': pan, 'joint_head_tilt': tilt}, seconds=1.5)
+                    time.sleep(SEARCH_DWELL)
+                    self.keep_found()
+                pans.reverse()       # sweep back the other way at the next tilt
+        finally:
+            self.keep_found()
+            found = [t for t in SEARCH_TARGETS if self.found(t)]
+            self.say(f'Looked around here; found so far: {", ".join(found) if found else "nothing"}.')
+
+    def keep_found(self):
+        """Remember objects the detector has confirmed at this look-point."""
+        for label in SEARCH_TARGETS:
+            o = self.objects.get(label)
+            if o and o.get('confirmed') and label not in self.search_results:
+                self.search_results[label] = o
+
+    def found(self, label):
+        return self.search_results.get(label)
+
+    def on_objects(self, msg):
+        try:
+            self.objects = {o['label']: o for o in json.loads(msg.data)}
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def on_objects_gripper(self, msg):
+        try:
+            self.objects_gripper = {o['label']: o for o in json.loads(msg.data)}
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def gripper_sees(self, label, seconds=10.0):
+        """Clear the gripper-camera detector's list and wait for the object to be confirmed again."""
+        if not self.objects_gripper_reset.wait_for_service(timeout_sec=3.0):
+            return None
+        self.call(self.objects_gripper_reset)
+        self.objects_gripper = {}
+        end = time.time() + seconds
+        while time.time() < end:
+            o = self.objects_gripper.get(label)
+            if o and o.get('confirmed'):
+                return o['position']
+            time.sleep(0.2)
+        return None
+
     def close_drawer(self):
         if self.opening is not None and self.opening <= 0.0:
             self.say('The drawer is already closed.')
@@ -410,7 +672,10 @@ class DrawerTask(Node):
         (as grabJam.py does for the jar)."""
         try:
             offset = 0.0
+            yaw0 = self.base_pose()[2]
             for _ in range(4):
+                if abs(wrap(self.base_pose()[2] - yaw0)) > math.radians(5):
+                    raise TaskFailed('the base turned while sliding sideways (the arm may have hit something).')
                 target = self.map_to_base((x_map, 0.0, 0.0))
                 offset = target.x - self.frame_in_base('link_grasp_center').x
                 if abs(offset) < 0.01:

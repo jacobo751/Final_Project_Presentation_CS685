@@ -44,11 +44,22 @@ from handle_geometry import depth_to_meters      # noqa: E402
 
 LABELS = {'water bottle': 101, 'milk carton': 102}
 
-# STARTING colour ranges (OpenCV HSV).  I have not seen the simulator's bottle/milk textures:
-# run with debug_image on, look at /objects/debug_image and adjust, or use backend:=yolo.
+# Colour ranges (OpenCV HSV), measured on the simulator's head camera (Dec 12):
+#   water bottle: black plastic (V 0-40); the grey sink is V ~95, the navy cabinets have S ~150.
+#   milk carton:  blue print, median HSV (104, 185, 208); the navy cabinets are far darker (V ~45).
+# The faucet and the floor tiles are as dark as the bottle, so every blob is also measured in 3D
+# and must fit SIZE_DEFAULTS (map frame, metres): 'top' = highest point, 'height', 'width'.
 HSV_DEFAULTS = {
-    'water bottle': {'low': [90, 60, 60], 'high': [125, 255, 255], 'min_area': 150},
-    'milk carton': {'low': [0, 0, 200], 'high': [179, 40, 255], 'min_area': 250},
+    'water bottle': {'low': [0, 0, 0], 'high': [179, 90, 40], 'min_area': 120},
+    'milk carton': {'low': [95, 120, 120], 'high': [120, 255, 255], 'min_area': 40},
+}
+SIZE_DEFAULTS = {
+    # width is measured across the line of sight. Measured: bottle in the sink ~0.08; the black utensil
+    # holder on the counter 0.15 (same colour and height as the bottle); milk carton 0.06.
+    # 'bottom' must be at or below the counter top (0.92 m): the object stands on something. The coffee
+    # machine's black spout part (bottom 1.00) otherwise looks like the bottle.
+    'water bottle': {'top': [0.80, 1.15], 'bottom': [0.60, 0.97], 'height': [0.08, 0.35], 'width': [0.04, 0.11]},
+    'milk carton': {'top': [0.75, 1.40], 'bottom': [0.60, 0.97], 'height': [0.05, 0.35], 'width': [0.03, 0.12]},
 }
 
 
@@ -60,6 +71,11 @@ class ObjectDetector(Node):
         p('backend', 'hsv')
         p('process_hz', 4.0)
         p('min_hits', 4)
+        p('min_range', 0.5)                   # ignore blobs this close to the camera (the robot itself)
+        p('half_depth', 0.03)                 # half the objects' depth (bottle and carton are ~6-7 cm)
+        p('max_range', 2.0)                   # ignore blobs further than this (sizes get unreliable;
+                                              # at 2.9 m a kitchen stool passed as the bottle)
+        p('log_blobs', False)                 # log every blob's 3D size (for tuning SIZE_DEFAULTS)
         p('map_frame', 'map')
         p('yolo_weights', 'yolov8s-worldv2.pt')
         p('yolo_conf', 0.25)
@@ -69,6 +85,8 @@ class ObjectDetector(Node):
             p(f'{key}_hsv_high', rg['high'])
             p(f'{key}_min_area', rg['min_area'])
             p(f'{key}_marker_id', LABELS[label])
+            for dim, rng in SIZE_DEFAULTS[label].items():
+                p(f'{key}_{dim}_range', rng)
         cam = self.get_parameter('camera').value
         if cam == 'gripper':
             color, depth, info = '/gripper_camera/image_raw', '/gripper_camera/depth/image_rect_raw', '/gripper_camera/camera_info'
@@ -80,6 +98,8 @@ class ObjectDetector(Node):
             p(name, val)
 
         self.ids = {l: int(self.get_parameter(l.replace(' ', '_') + '_marker_id').value) for l in LABELS}
+        self.sizes = {l: {dim: tuple(self.get_parameter(f"{l.replace(' ', '_')}_{dim}_range").value)
+                          for dim in SIZE_DEFAULTS[l]} for l in LABELS}
         if self.get_parameter('backend').value == 'yolo':
             self.backend = og.YoloWorldBackend(list(LABELS), self.get_parameter('yolo_weights').value,
                                                self.get_parameter('yolo_conf').value)
@@ -91,7 +111,7 @@ class ObjectDetector(Node):
                 ranges[label] = {'low': tuple(self.get_parameter(f'{key}_hsv_low').value),
                                  'high': tuple(self.get_parameter(f'{key}_hsv_high').value),
                                  'min_area': int(self.get_parameter(f'{key}_min_area').value)}
-            self.backend = og.HsvBackend(ranges)
+            self.backend = og.HsvBackend(ranges, max_blobs=6)
             self.get_logger().info('HSV backend: tune the *_hsv_low/high parameters with the debug image')
         self.registry = og.ObjectRegistry(min_hits=int(self.get_parameter('min_hits').value))
         self.K, self.depth, self.last_run = None, None, 0.0
@@ -142,20 +162,56 @@ class ObjectDetector(Node):
         depth = self.depth
         if depth.shape[:2] != image.shape[:2]:
             depth = cv2.resize(depth, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST)
-        for det in detections:
-            xyz = og.box_to_camera_xyz(det.box, depth, fx, fy, cx, cy)
-            if xyz is None:
+        try:
+            tf = self.tf_buffer.lookup_transform(self.get_parameter('map_frame').value, frame, Time())
+        except TransformException:
+            self.get_logger().warning(f'no TF {frame} -> map yet', throttle_duration_sec=5.0)
+            return
+        q, t = tf.transform.rotation, tf.transform.translation
+        R, T = og.quat_to_matrix(q.x, q.y, q.z, q.w), np.array([t.x, t.y, t.z])
+        done = set()
+        for det in detections:                       # largest blobs first, several per label
+            if det.label in done:
                 continue
+            if det.pixels is not None:
+                # Measure the blob in 3D (map frame) and keep it only if its size and height fit the object.
+                pts = og.blob_points(det.pixels, depth, fx, fy, cx, cy)
+                m = og.measure(pts @ R.T + T, camera_xy=T[:2]) if len(pts) else None
+                if m is not None and self.get_parameter('log_blobs').value:
+                    self.get_logger().info(f"blob {det.label}: top {m['top']:.2f} bottom {m['bottom']:.2f} "
+                                           f"height {m['height']:.2f} width {m['width']:.2f} at "
+                                           f"({m['xy'][0]:.2f}, {m['xy'][1]:.2f}) fits={og.fits(m, self.sizes[det.label])}")
+                if m is None or not og.fits(m, self.sizes[det.label]):
+                    continue
+                rng = np.hypot(m['xy'][0] - T[0], m['xy'][1] - T[1])
+                if rng < self.get_parameter('min_range').value:
+                    continue                         # the robot's own (black) gripper and arm
+                if rng > self.get_parameter('max_range').value:
+                    continue                         # too far to measure the size reliably
+                # The camera sees only the near side, so move the point back along the line of sight by half
+                # the object's depth: the marker goes on the centre of the top (a grab aimed at the front
+                # face knocked the carton over).
+                sight = np.array([m['xy'][0] - T[0], m['xy'][1] - T[1]])
+                sight /= max(1e-6, float(np.hypot(*sight)))
+                half = self.get_parameter('half_depth').value
+                top_map = np.array([m['xy'][0] + half * sight[0], m['xy'][1] + half * sight[1], m['top']])
+                xyz = tuple(R.T @ (top_map - T))     # top-centre, back in the camera frame
+                self.registry.add(det.label, tuple(top_map))
+            else:                                    # YOLO boxes: no pixel mask
+                xyz = og.box_to_camera_xyz(det.box, depth, fx, fy, cx, cy)
+                if xyz is None:
+                    continue
+                self.map_register(det.label, frame, xyz)
+            done.add(det.label)
             seen.append((det, xyz))
             m = Marker()
             m.header.frame_id, m.header.stamp = frame, msg.header.stamp
             m.ns, m.id, m.type, m.action = 'virtual_aruco', self.ids[det.label], Marker.CUBE, Marker.ADD
-            m.pose.position.x, m.pose.position.y, m.pose.position.z = xyz
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = (float(c) for c in xyz)
             m.pose.orientation.w = 1.0
             m.scale.x = m.scale.y = m.scale.z = 0.05
             m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.8, 0.9, 1.0
             markers.markers.append(m)
-            self.map_register(det.label, frame, xyz)
         if markers.markers:
             self.marker_pub.publish(markers)
             self._publish_json()
