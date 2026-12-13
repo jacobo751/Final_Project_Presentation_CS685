@@ -7,6 +7,7 @@ Starts the same four pieces as the four-terminal setup, then asks what to do:
     Terminal 2  Grasp/robot_kinematics_arm.py              (IK server)
     Terminal 3  Jacobo_version/grabJam.py                  (the grasp)
     Terminal 4  /start_grab service call                   (sent when you type the command)
+    Terminal 5  Jacobo_version/drawer_task.py              (open drawer, put the jar in, close it)
 
 Usage (after `micromamba activate stretch_humble` and `source ~/ament_ws/install/setup.zsh`):
 
@@ -14,7 +15,13 @@ Usage (after `micromamba activate stretch_humble` and `source ~/ament_ws/install
     python run_jacobo.py --terminal   # asks in the terminal instead
     python run_jacobo.py --minimal    # only the kitchen counter instead of the full large_house
 
-Type "Pick up the jam jar" in the box. "Quit" (or Ctrl+C) stops everything.
+Commands, in this order (type the number or the words):
+    1  "Open the drawer"
+    2  "Pick up the jam jar"
+    3  "Put the jam jar in the drawer"
+    4  "Close the drawer"
+"Put the jam jar in the drawer" without the jar in the gripper does all four.
+"Quit" (or Ctrl+C) stops everything.
 Each piece writes its full output to a log file; the folder is printed at start.
 The four-terminal way still works the same; this script does not change any file.
 """
@@ -43,6 +50,7 @@ LOG_DIR = os.path.join(os.path.expanduser('~/.ros/jacobo_run'), time.strftime('%
 SIM_TIMEOUT = 180.0     # seconds to wait for the simulator to come up
 NODES_TIMEOUT = 60.0    # seconds to wait for the IK server and grabJam.py
 GRAB_TIMEOUT = 240.0    # seconds to wait for the grab to finish
+DRAWER_TIMEOUT = 1200.0 # seconds to wait for one drawer step (the simulator runs far slower than real time)
 
 # grabJam.py lines that are only noise while it waits to be started.
 QUIET = ('has NOT been located', 'Waiting for IK', 'Waiting for Joint States')
@@ -51,7 +59,10 @@ LOG_PREFIX = re.compile(r'^\[(INFO|WARN|ERROR)\] \[[0-9.]+\] \[[^\]]+\]: ')
 procs = []   # (name, Popen, log file)
 USE_POPUP = '--terminal' not in sys.argv
 FULL_HOUSE = '--minimal' not in sys.argv
-QUESTION = 'What should the robot do?\n(for example: Pick up the jam jar)'
+QUESTION = ('Type a number (or the words):\n'
+            '1. Open the drawer\n2. Pick up the jam jar\n3. Put the jam jar in the drawer\n4. Close the drawer\n'
+            '5. Do all four steps')
+NUMBERS = {'1': 'open_drawer', '2': 'grab', '3': 'put_jar', '4': 'close_drawer', '5': 'all'}
 
 
 def ask_popup(message):
@@ -134,9 +145,12 @@ class Runner(Node):
     def __init__(self):
         super().__init__('run_jacobo')
         self.have_joints = False
+        self.finger = -1.0
         self.create_subscription(JointState, '/stretch/joint_states', self.on_joints, 10)
         self.traj = ActionClient(self, FollowJointTrajectory, '/stretch_controller/follow_joint_trajectory')
         self.start_grab = self.create_client(Trigger, '/start_grab')
+        self.drawer = {name: self.create_client(Trigger, '/' + name)
+                       for name in ('open_drawer', 'place_in_drawer', 'close_drawer', 'go_home')}
         # When the jar is held, the gripper camera sees its lid marker (ID 100) between the fingers.
         self.jar_seen_at = 0.0
         self.create_subscription(MarkerArray, '/gripper_aruco/marker_array', self.on_gripper_markers, 10)
@@ -152,8 +166,17 @@ class Runner(Node):
             rclpy.spin_once(self, timeout_sec=0.1)
         return time.time() - self.jar_seen_at < seconds
 
-    def on_joints(self, _msg):
+    def on_joints(self, msg):
         self.have_joints = True
+        if 'joint_gripper_finger_left' in msg.name:
+            self.finger = msg.position[msg.name.index('joint_gripper_finger_left')]
+
+    def finger_holds_jar(self):
+        """grabJam.py closes the fingers toward -0.15. On the jar they stop at about +0.03; empty they reach
+        -0.15. This is steadier than the camera, which only sees the lid marker now and then."""
+        for _ in range(10):
+            rclpy.spin_once(self, timeout_sec=0.1)
+        return self.finger > -0.10
 
     def wait_for(self, what, ready, timeout):
         say(f'Waiting for {what}...')
@@ -170,7 +193,10 @@ class Runner(Node):
         return '/milestoneII/execute_cartesian_point' in names
 
     def call_start_grab(self):
-        future = self.start_grab.call_async(Trigger.Request())
+        return self.call(self.start_grab)
+
+    def call(self, client):
+        future = client.call_async(Trigger.Request())
         rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
         return future.result()
 
@@ -183,10 +209,49 @@ def wants_jam_jar(text):
     return action and thing
 
 
-def follow_grab(log_path):
-    """Print grabJam.py's progress until the jar is lifted. Returns True on success."""
+def parse_command(text):
+    """'grab', 'put_jar', 'open_drawer', 'close_drawer', 'all', or None if not understood."""
+    number = text.strip().rstrip('.')
+    if number in NUMBERS:                # "1", "2", "3" or "4"
+        return NUMBERS[number]
+    words = re.findall(r'[a-z]+', text.lower())
+    drawer = 'drawer' in words or 'drawers' in words
+    thing = 'jar' in words or 'jam' in words
+    if drawer and thing:
+        return 'put_jar'                # "Put the jam jar in the drawer"
+    if drawer and 'open' in words:
+        return 'open_drawer'
+    if drawer and ('close' in words or 'shut' in words):
+        return 'close_drawer'
+    if wants_jam_jar(text):
+        return 'grab'
+    return None
+
+
+def follow_drawer(log_path, step, start):
+    """Print drawer_task.py's progress for one step, from byte offset start (taken before the
+    request was sent, so a step that finishes at once is not missed). Returns True if it reports done."""
     with open(log_path) as f:
-        f.seek(0, os.SEEK_END)
+        f.seek(start)
+        end = time.time() + DRAWER_TIMEOUT
+        while time.time() < end:
+            check_alive()
+            line = f.readline()
+            if not line:
+                time.sleep(0.1)
+                continue
+            print('   ' + LOG_PREFIX.sub('', line.rstrip()), flush=True)
+            if f'DRAWER_TASK: {step} done' in line:
+                return True
+            if f'DRAWER_TASK: {step} FAILED' in line:
+                return False
+    return False
+
+
+def follow_grab(log_path, start):
+    """Print grabJam.py's progress until the jar is lifted, from byte offset start. Returns True on success."""
+    with open(log_path) as f:
+        f.seek(start)
         end = time.time() + GRAB_TIMEOUT
         lifted_at = None
         while time.time() < end:
@@ -224,8 +289,52 @@ def main():
         say('Starting the IK server (Terminal 2) and grabJam.py (Terminal 3)...')
         start('t2_ik', [sys.executable, 'robot_kinematics_arm.py'], cwd=GRASP_DIR)
         grab_log = start('t3_grabjam', [sys.executable, 'grabJam.py'], cwd=HERE)
+        drawer_log = start('t5_drawer', [sys.executable, 'drawer_task.py'], cwd=HERE)
         node.wait_for('the IK server', node.ik_ready, NODES_TIMEOUT)
         node.wait_for('grabJam.py', node.start_grab.service_is_ready, NODES_TIMEOUT)
+        node.wait_for('drawer_task.py', node.drawer['open_drawer'].service_is_ready, NODES_TIMEOUT)
+
+        holding = False   # set when a grab succeeds, cleared when the jar is put down
+
+        def drawer_step(step):
+            start = os.path.getsize(drawer_log)
+            result = node.call(node.drawer[step])
+            if result is None or not result.success:
+                say(f'drawer_task.py did not start {step}: {result.message if result else "no answer"}')
+                return False
+            ok = follow_drawer(drawer_log, step, start)
+            if not ok:
+                say(f'{step} did not finish. Full log: {drawer_log}')
+            return ok
+
+        def grab():
+            if not drawer_step('go_home'):     # the grab must start from the original spot
+                return False
+            start = os.path.getsize(grab_log)
+            result = node.call_start_grab()   # Terminal 4
+            if result is None:
+                say('grabJam.py did not answer the start call.')
+                return False
+            if not result.success:
+                say(f'{result.message} Restart run_jacobo.py to grab again (the jar has moved).')
+                return False
+            say('Picking up the jam jar...')
+            if not follow_grab(grab_log, start):
+                say(f'The grab did not finish. Full log: {grab_log}')
+                return False
+            if not node.finger_holds_jar():
+                say(f'The arm lifted, but the fingers closed to {node.finger:.3f}: the jar was probably missed.')
+                return False
+            nonlocal holding
+            holding = True
+            return True
+
+        def finished(text):
+            nonlocal message
+            say(f'Done: {text} Choose "Quit" (or Ctrl+C) to stop everything.')
+            message = f'Done: {text}\n\n' + QUESTION
+            if USE_POPUP and sys.platform == 'darwin':
+                subprocess.run(['osascript', '-e', 'beep'])
 
         say('Robot is ready.')
         message = 'Robot is ready.\n\n' + QUESTION
@@ -234,28 +343,43 @@ def main():
             message = QUESTION
             if text.lower() in ('quit', 'exit', 'q'):
                 break
-            if not wants_jam_jar(text):
-                message = f'Sorry, I don\'t know "{text}".\nI only know how to pick up the jam jar.\n\n' + QUESTION
-                say('Sorry, I only know how to pick up the jam jar. Try "Pick up the jam jar".')
+            command = parse_command(text)
+            if command is None:
+                message = f'Sorry, I don\'t know "{text}".\n\n' + QUESTION
+                say('Sorry, type 1 to 5 (1 Open the drawer, 2 Pick up the jam jar, '
+                    '3 Put the jam jar in the drawer, 4 Close the drawer, 5 Do all four steps).')
                 continue
 
-            result = node.call_start_grab()   # Terminal 4
-            if result is None:
-                say('grabJam.py did not answer the start call.')
-                continue
-            if not result.success:
-                say(f'{result.message} Restart run_jacobo.py to grab again (the jar has moved).')
-                continue
-            say('Picking up the jam jar...')
-            if not follow_grab(grab_log):
-                say(f'The grab did not finish. Full log: {grab_log}')
-            elif node.jar_in_gripper():
-                say('Done: the jam jar is lifted in the gripper. Choose "Quit" (or Ctrl+C) to stop everything.')
-                message = 'Done: the jam jar is lifted in the gripper.\nClick Quit to stop the robot.'
-                if USE_POPUP and sys.platform == 'darwin':
-                    subprocess.run(['osascript', '-e', 'beep'])
-            else:
-                say('The arm lifted, but the gripper camera does not see the jar: it was probably missed.')
+            if command == 'grab':
+                if grab():
+                    finished('the jam jar is lifted in the gripper. Next: Put the jam jar in the drawer.')
+            elif command in ('open_drawer', 'close_drawer'):
+                say(f'{"Opening" if command == "open_drawer" else "Closing"} the drawer...')
+                if drawer_step(command):
+                    finished('the drawer is open. Next: Pick up the jam jar.' if command == 'open_drawer'
+                             else 'the drawer is closed.')
+            elif command == 'put_jar' and holding:
+                say('Putting the jam jar in the drawer...')
+                if drawer_step('place_in_drawer'):
+                    holding = False
+                    finished('the jam jar is in the drawer. Next: Close the drawer.')
+            elif command in ('put_jar', 'all'):
+                # Runs whatever is left of the four steps (open, pick up, put in, close).
+                say('Doing all four steps: open the drawer, pick up the jar, put it in, close the drawer.')
+                if not holding:
+                    say('Step 1: opening the drawer...')
+                    if not drawer_step('open_drawer'):
+                        continue
+                    say('Step 2: picking up the jam jar...')
+                    if not grab():
+                        continue
+                say('Step 3: putting the jam jar in the drawer...')
+                if not drawer_step('place_in_drawer'):
+                    continue
+                holding = False
+                say('Step 4: closing the drawer...')
+                if drawer_step('close_drawer'):
+                    finished('the jam jar is in the drawer and the drawer is closed.')
     except KeyboardInterrupt:
         print()
     except RuntimeError as e:
