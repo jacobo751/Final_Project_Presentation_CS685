@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+MUJOCO_LOG.TXT
+problem_generated.pddl
