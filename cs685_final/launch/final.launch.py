@@ -47,6 +47,15 @@ def generate_launch_description():
             description = "Turn on ARUCO marker detection",
         )
     
+    # minimal:=true  -> only the kitchen counter, floor and robot (the default, as before)
+    # minimal:=false -> the full large_house environment
+    minimal = DeclareLaunchArgument(
+            "minimal",
+            default_value = "true",
+            choices = ["true", "false"],
+            description = "Load only the kitchen counter instead of the full large_house",
+        )
+
     cameras = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([
@@ -55,7 +64,7 @@ def generate_launch_description():
                 "milestoneV.launch.py",
             ])
         ),
-        launch_arguments={"use_cameras": "true", "minimal": "true", "mode": "navigation"}.items(),
+        launch_arguments={"use_cameras": "true", "minimal": LaunchConfiguration("minimal"), "mode": "navigation"}.items(),
     )
 
 
@@ -70,10 +79,13 @@ def generate_launch_description():
                 "RMW_IMPLEMENTATION",
                 EnvironmentVariable("RMW_IMPLEMENTATION", default_value="rmw_cyclonedds_cpp"),
             ),
-            large_house_bringup_launch,
+            # large_house_bringup_launch is not started here: "cameras"
+            # (milestoneV.launch.py) already includes it, and starting it
+            # twice ran two simulators that confused the jar's position.
             spacy_task_controller,
         ]),
         aruco,
+        minimal,
         cameras,
         # ARUCO Marker Node
         Node(
