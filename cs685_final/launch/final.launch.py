@@ -4,7 +4,7 @@ from launch import LaunchDescription
 from launch.conditions import IfCondition
 from launch.actions import DeclareLaunchArgument, GroupAction, ExecuteProcess, IncludeLaunchDescription, LogInfo, OpaqueFunction,  SetEnvironmentVariable
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.substitutions import FindPackageShare
 from nav2_common.launch import RewrittenYaml
 
@@ -56,6 +56,22 @@ def generate_launch_description():
             description = "Load only the kitchen counter instead of the full large_house",
         )
 
+    # unknown:=false -> the known large_house (the default)
+    # unknown:=true  -> the new/uncertain/unknown house (new_large_house.xml): same kitchen, but the
+    #                   jam jar is on the living-room coffee table and the water bottle in the bedroom.
+    # The simulator driver picks the scene from CS685_HOUSE_SCENE, which is all that
+    # cs685_fall26_materials' new_large_house.launch.py sets. minimal:=true only applies to the known house.
+    unknown = DeclareLaunchArgument(
+            "unknown",
+            default_value = "false",
+            choices = ["true", "false"],
+            description = "Load the new/uncertain/unknown large house instead of the known one",
+        )
+    house_scene = SetEnvironmentVariable(
+        "CS685_HOUSE_SCENE",
+        PythonExpression(["'new_large_house' if '", LaunchConfiguration("unknown"), "' == 'true' else 'large_house'"]),
+    )
+
     cameras = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             PathJoinSubstitution([
@@ -86,6 +102,8 @@ def generate_launch_description():
         ]),
         aruco,
         minimal,
+        unknown,
+        house_scene,   # must come before "cameras", which starts the simulator
         cameras,
         # ARUCO Marker Node
         Node(

@@ -16,6 +16,7 @@ Usage (after `micromamba activate stretch_humble` and `source ~/ament_ws/install
     python run_jacobo.py              # asks in a pop-up box
     python run_jacobo.py --terminal   # asks in the terminal instead
     python run_jacobo.py --minimal    # only the kitchen counter instead of the full large_house
+    python run_jacobo.py --unknown    # the new/uncertain/unknown house (jar in the living room, bottle in the bedroom)
 
 Commands, in this order (type the number or the words):
     1  "Open the drawer"
@@ -25,6 +26,7 @@ Commands, in this order (type the number or the words):
     5  all four steps
     6  "Search for the water bottle and milk carton"
     7  "Put the milk carton in the sink"
+    8  uncertain environment: 6 then 7 (search, then the milk carton to the sink)
 "Put the jam jar in the drawer" without the jar in the gripper does all four.
 "Quit" (or Ctrl+C) stops everything.
 Each piece writes its full output to a log file; the folder is printed at start.
@@ -67,10 +69,12 @@ LOG_PREFIX = re.compile(r'^\[(INFO|WARN|ERROR)\] \[[0-9.]+\] \[[^\]]+\]: ')
 procs = []   # (name, Popen, log file)
 USE_POPUP = '--terminal' not in sys.argv
 FULL_HOUSE = '--minimal' not in sys.argv
+UNKNOWN_HOUSE = '--unknown' in sys.argv
 QUESTION = ('Type a number (or the words):\n'
             '1. Open the drawer\n2. Pick up the jam jar\n3. Put the jam jar in the drawer\n4. Close the drawer\n'
             '5. Do all four steps\n6. Search for the water bottle and milk carton\n'
-            '7. Put the milk carton in the sink')
+            '7. Put the milk carton in the sink\n'
+            '8. Uncertain environment: search, then the milk carton to the sink (6 + 7)')
 # What grabJam.py grabs (its parameters). Marker 100 is the real ArUco marker on the jar lid; 102 is the
 # virtual marker Perception/object_detector.py puts on top of the milk carton.
 # holds_above: after the grab, fingers stopped above this value mean the object is in the gripper.
@@ -78,7 +82,8 @@ JAR = {'name': 'jam jar', 'marker_id': 100, 'z_grab_offset': 0.016, 'gripper_clo
        'holds_above': -0.10, 'prepare': 'go_home'}
 MILK = {'name': 'milk carton', 'marker_id': 102, 'z_grab_offset': 0.0, 'gripper_close': -0.35, 'min_lift': 0.857,
         'holds_above': -0.15, 'prepare': 'line_up_milk'}
-NUMBERS = {'1': 'open_drawer', '2': 'grab', '3': 'put_jar', '4': 'close_drawer', '5': 'all', '6': 'search', '7': 'milk_to_sink'}
+NUMBERS = {'1': 'open_drawer', '2': 'grab', '3': 'put_jar', '4': 'close_drawer', '5': 'all', '6': 'search', '7': 'milk_to_sink',
+           '8': 'uncertain'}
 
 
 def ask_popup(message):
@@ -242,11 +247,13 @@ def wants_jam_jar(text):
 
 
 def parse_command(text):
-    """'grab', 'put_jar', 'open_drawer', 'close_drawer', 'all', 'search', 'milk_to_sink', or None."""
+    """'grab', 'put_jar', 'open_drawer', 'close_drawer', 'all', 'search', 'milk_to_sink', 'uncertain', or None."""
     number = text.strip().rstrip('.')
     if number in NUMBERS:                # "1", "2", "3" or "4"
         return NUMBERS[number]
     words = re.findall(r'[a-z]+', text.lower())
+    if 'uncertain' in words:
+        return 'uncertain'              # "Uncertain environment"
     if 'sink' in words and any(w in words for w in ('milk', 'carton')):
         return 'milk_to_sink'           # "Put the milk carton in the sink"
     if (any(w in words for w in ('search', 'find', 'look', 'where'))
@@ -315,10 +322,14 @@ def main():
     rclpy.init()
     node = Runner()
     try:
-        scene = 'the full large_house' if FULL_HOUSE else 'the kitchen counter only (minimal)'
+        if UNKNOWN_HOUSE:
+            scene = 'the new/uncertain/unknown house (new_large_house)'
+        else:
+            scene = 'the full large_house' if FULL_HOUSE else 'the kitchen counter only (minimal)'
         say(f'Starting the simulator (Terminal 1) with {scene}...')
         start('t1_simulator', ['ros2', 'launch', 'cs685_final', 'final.launch.py',
-                               f'minimal:={"false" if FULL_HOUSE else "true"}'])
+                               f'minimal:={"false" if FULL_HOUSE or UNKNOWN_HOUSE else "true"}',
+                               f'unknown:={"true" if UNKNOWN_HOUSE else "false"}'])
         node.wait_for('the simulator (robot joint states)', lambda: node.have_joints, SIM_TIMEOUT)
         node.wait_for('the robot controller', lambda: node.traj.server_is_ready(), SIM_TIMEOUT)
         time.sleep(5.0)  # let the cameras and ArUco detectors start
@@ -393,12 +404,27 @@ def main():
             command = parse_command(text)
             if command is None:
                 message = f'Sorry, I don\'t know "{text}".\n\n' + QUESTION
-                say('Sorry, type 1 to 6 (1 Open the drawer, 2 Pick up the jam jar, '
+                say('Sorry, type 1 to 8 (1 Open the drawer, 2 Pick up the jam jar, '
                     '3 Put the jam jar in the drawer, 4 Close the drawer, 5 Do all four steps, '
-                    '6 Search for the water bottle and milk carton, 7 Put the milk carton in the sink).')
+                    '6 Search for the water bottle and milk carton, 7 Put the milk carton in the sink, '
+                    '8 Uncertain environment: 6 then 7).')
                 continue
 
-            if command == 'milk_to_sink':
+            if command == 'uncertain':
+                if holding:
+                    say('The jam jar is in the gripper: put it in the drawer first (3).')
+                    continue
+                say('Uncertain environment: search for the objects, then put the milk carton in the sink.')
+                say('Step 1: searching for the water bottle and milk carton...')
+                if not drawer_step('search_objects'):
+                    continue
+                say('Step 2: picking up the milk carton...')
+                if not grab(MILK):
+                    continue
+                say('Step 3: carrying it to the sink...')
+                if drawer_step('place_in_sink'):
+                    finished('uncertain environment done: both objects were found and the milk carton is in the sink.')
+            elif command == 'milk_to_sink':
                 if holding:
                     say('The jam jar is in the gripper: put it in the drawer first (3).')
                     continue

@@ -11,6 +11,19 @@ A Hello Robot Stretch 3, simulated in MuJoCo in the `large_house` scene, carries
 | 5 | Do all four steps | Steps 1 to 4 in a row |
 | 6 | Search for the water bottle and milk carton | Looks around with the head camera and drives to other viewpoints until both are found |
 | 7 | Put the milk carton in the sink | Picks up the milk carton and places it in the sink |
+| 8 | Uncertain environment | Runs 6 then 7 in one go: searches for the objects, then puts the milk carton in the sink |
+
+### Environments
+
+The goal in both is: **water bottle in the sink AND jam jar in a kitchen drawer**.
+
+| Environment | Start with | Jam jar | Water bottle |
+|---|---|---|---|
+| Known (`large_house`) | `python run_jacobo.py` | Kitchen counter, next to the drawer | Already in the sink |
+| Uncertain/unknown (`new_large_house`) | `python run_jacobo.py --unknown` | Living-room coffee table | Bedroom counter |
+
+The kitchen (drawer and sink) and the robot's start pose are the same in both.
+What the robot does in the unknown house, its limits and the next step (SLAM + Nav2) are in the [Jacobo_version README](cs685_final/cs685_final/Jacobo_version/README.md#unknown-environment).
 
 The working version is in [`cs685_final/cs685_final/Jacobo_version/`](cs685_final/cs685_final/Jacobo_version/). Its [README](cs685_final/cs685_final/Jacobo_version/README.md) has the system diagrams.
 
@@ -54,21 +67,23 @@ All of them go in `~/ament_ws/src/`, next to this repository:
    [Linux](https://github.com/dporfirio/cs685_fall26_materials/blob/main/GettingStartedLinux.md) or
    [Windows](https://github.com/dporfirio/cs685_fall26_materials/blob/main/GettingStartedWindows.md).
 
-2. **Clone this repository** into the workspace:
+2. **Get the latest course materials.** The unknown environment needs `cs685_fall26_materials` from 7 December 2026 or later (`git -C ~/ament_ws/src/cs685_fall26_materials pull`).
+
+3. **Clone this repository** into the workspace:
 
    ```bash
    cd ~/ament_ws/src
    git clone https://github.com/jacobo751/Final_Project_Presentation_CS685.git
    ```
 
-3. **Install the Python packages** used by the IK server and the object detector, if the guide did not already install them:
+4. **Install the Python packages** used by the IK server and the object detector, if the guide did not already install them:
 
    ```bash
    micromamba activate stretch_humble
    python -m pip install ikpy opencv-python
    ```
 
-4. **Build the workspace**. This installs the launch file, so `ros2 launch cs685_final final.launch.py` can find it:
+5. **Build the workspace**. This installs the launch file, so `ros2 launch cs685_final final.launch.py` can find it:
 
    ```bash
    micromamba activate stretch_humble
@@ -90,12 +105,13 @@ python run_jacobo.py
 On Linux with bash, source `setup.bash` instead of `setup.zsh`.
 
 `run_jacobo.py` starts everything in one terminal: the simulator, the cameras, the ArUco detectors, the IK server, the grasp node, the task node and two object detectors. It waits until all of them are ready (the simulator can take a few minutes), then asks for a command in a pop-up box.
-Type a number from 1 to 7, or the words, for example `Open the drawer`. Choose **Quit** or press Ctrl+C to stop everything.
+Type a number from 1 to 8, or the words, for example `Open the drawer`. Choose **Quit** or press Ctrl+C to stop everything.
 
 | Option | Effect |
 |---|---|
 | `python run_jacobo.py --terminal` | Ask for commands in the terminal instead of a pop-up box |
 | `python run_jacobo.py --minimal` | Load only the kitchen counter instead of the full `large_house` (starts faster) |
+| `python run_jacobo.py --unknown` | Load the new/uncertain/unknown house (`new_large_house`) instead of the known one |
 
 The output of each process goes to `~/.ros/jacobo_run/<date-time>/`. The folder is printed at start.
 
@@ -119,7 +135,7 @@ The other folders (`Manipulation/`, `Search/`, `SpaCy to PDDL/`, `cs685_final/Pl
 
 | Problem | Fix |
 |---|---|
-| `Package 'cs685_final' not found` | Build the workspace (setup step 4), then `source ~/ament_ws/install/setup.zsh` |
-| `ModuleNotFoundError: ikpy` or `cv2` | Activate `stretch_humble` first, then install them (setup step 3) |
+| `Package 'cs685_final' not found` | Build the workspace (setup step 5), then `source ~/ament_ws/install/setup.zsh` |
+| `ModuleNotFoundError: ikpy` or `cv2` | Activate `stretch_humble` first, then install them (setup step 4) |
 | `Timed out waiting for ...` | Open that process's log in the folder printed at start |
 | The jar moved after a failed grasp | Quit and start `run_jacobo.py` again, which resets the scene |

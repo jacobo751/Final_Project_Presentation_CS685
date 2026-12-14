@@ -19,8 +19,10 @@ progress goes to the log, ending with one line the runner watches for:
                       Perception/object_detector.py (which gives each one a virtual
                       ArUco marker: 101 bottle, 102 milk). Sweeps the head almost all
                       the way round; if the bottle is not seen, drives to the next
-                      look-point (SEARCH_LOOK_POINTS) and looks again. Object
+                      look-point (SEARCH_ROUTES) and looks again. Object
                       positions are never given: they come from the camera.
+                      After looking outside the kitchen it drives back the way it
+                      came, so the next steps start from the kitchen.
 
 The drawer is stack_2_main_group_3 in large_house.xml: the top drawer 0.55 m to
 the left of the jam jar on the same counter. Its numbers below come from that file
@@ -69,10 +71,20 @@ SEARCH_REQUIRED = ('water bottle',)
 SEARCH_PANS = (1.5, 0.9, 0.3, -0.3, -0.9, -1.5, -2.1, -2.7, -3.3, -3.9)   # head pan range is -4.04 .. 1.73
 SEARCH_TILTS = (-0.35, -0.7)     # far, then near (into the sink)
 SEARCH_DWELL = 2.5               # seconds per view (the detector needs 4 sightings)
-# Search route: places to look from, in the kitchen, in order (map x, y). These are viewpoints, not object
-# positions (like coverage_waypoints in Search/search.py). The sink is only visible from close by: from
-# the start spot it is below the rim.
-SEARCH_LOOK_POINTS = ((1.0, -1.98),)
+# Search routes, in order: each is a list of points (map x, y) to drive through; the robot looks around at
+# the last one. These are viewpoints, not object positions (like coverage_waypoints in Search/search.py),
+# and the search stops as soon as the water bottle is seen.
+#   1. Beside the sink: the sink is only visible from close by (from the start spot it is below the rim).
+#   2. Into the room south of the kitchen, through the middle of its doorway (x 2.28 .. 3.80 at y = -6.08).
+#      Only the new/uncertain/unknown house (new_large_house.xml) has a room there, a bedroom; in the known
+#      house the bottle is found at route 1, so this one is never driven. From large_house_kitchen.xml and
+#      new_large_house.xml: the kitchen island spans x 0.70 .. 3.25, y -4.40 .. -3.75 (so go down its east
+#      side at x = 3.55), the stools reach x 2.82 and y -4.67, and the bed spans x 2.21 .. 3.87, y -10.11 ..
+#      -7.95. The look-point is within the detector's 2.0 m range of anything on the bedside table.
+SEARCH_ROUTES = (
+    ((1.0, -1.98),),
+    ((3.55, -3.0), (3.55, -5.0), (3.04, -5.0), (3.04, -7.0), (4.4, -8.0)),
+)
 
 # ---- Sink (sink_left_group in large_house.xml; a fixture, like the drawer). Its basin spans x 0.085..0.525,
 # y -2.163..-1.797, floor at z 0.734, rim 0.92; the room is on the +x side. The water bottle stands in the
@@ -342,17 +354,23 @@ class DrawerTask(Node):
         head = (self.positions['joint_head_pan'], self.positions['joint_head_tilt'])
         self.say('Raising the arm out of the way and looking around.')
         self.stow(TRAVEL_LIFT)
+        way_back = []     # points to drive back through, to return to the kitchen after leaving it
         try:
             self.look_around()
-            for x, y in SEARCH_LOOK_POINTS:
+            for route in SEARCH_ROUTES:
                 if all(self.found(t) for t in SEARCH_REQUIRED):
                     break
+                x, y = route[-1]
                 self.say(f'The water bottle is not in sight: driving to the next place to look from '
                          f'(x = {x:.2f}, y = {y:.2f}).')
-                self.go_to(x, y, self.home[2])
+                self.drive_route(route)
+                way_back = list(reversed(route[:-1])) if len(route) > 1 else []
                 self.look_around()
         finally:
             self.move({'joint_head_pan': head[0], 'joint_head_tilt': head[1]})
+        if way_back:
+            self.say('Driving back to the kitchen the way it came.')
+            self.drive_route(way_back)
         for label, marker in SEARCH_TARGETS.items():
             o = self.found(label)
             if o:
@@ -438,6 +456,16 @@ class DrawerTask(Node):
             self.say(f'The milk carton is in the sink at x = {x:.2f}, y = {y:.2f}, z = {z:.2f}.')
         else:
             raise TaskFailed(f'the carton ended up outside the sink, at x = {x:.2f}, y = {y:.2f}, z = {z:.2f}.')
+
+    def drive_route(self, points):
+        """Drive through each point in turn, in straight lines. Between points the base only turns toward
+        the next one; at the last point it faces the way it faced at home (as at every look-point)."""
+        for i, (x, y) in enumerate(points):
+            if i + 1 < len(points):
+                nx, ny = points[i + 1]
+                self.go_to(x, y, math.atan2(ny - y, nx - x))
+            else:
+                self.go_to(x, y, self.home[2])
 
     def look_for_object(self, label, pan, tilt, seconds=10.0):
         """Point the head, clear the detector's list, and wait for the object to be confirmed again."""
